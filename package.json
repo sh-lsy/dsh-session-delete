@@ -1,6 +1,6 @@
 {
   "name": "@sh-lsy/dsh-session-delete",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Session cleanup and in-place conversation rewind for DeepSeek Harness: delete sessions (single/batch) with artifact and attachment GC, and rewind to any earlier user message in the same session (opencode/Claude Code-style) with conflict-aware file restore, a mode chooser, and a /rewind candidate picker",
   "type": "module",
   "main": "index.js",
@@ -22,6 +22,15 @@
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
+  },
+  "author": "sh-lsy",
+  "homepage": "https://github.com/sh-lsy/dsh-session-delete#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sh-lsy/dsh-session-delete.git"
+  },
+  "bugs": {
+    "url": "https://github.com/sh-lsy/dsh-session-delete/issues"
   },
   "engines": {
     "dsh": ">=0.2.2-rc.3 <0.3.0"
