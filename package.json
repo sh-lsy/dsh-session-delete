@@ -19,6 +19,10 @@
     "LICENSE"
   ],
   "license": "MIT",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "engines": {
     "dsh": ">=0.2.2-rc.3 <0.3.0"
   },
