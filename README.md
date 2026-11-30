@@ -149,13 +149,23 @@ plugin or the delete feature.
 
 ## Install
 
+**From npm (recommended)**
+
 ```sh
-dsh plugin install <absolute path to this directory>
+dsh plugin --profile web add @sh-lsy/dsh-session-delete
+```
+
+Replace `web` with your profile name; in DSH Desktop use **Settings → Plugins**. After installing or updating, **restart DeepSeek Harness once** so the Host loads the recorder and the routes, then refresh the page — the undo icon appears on assistant messages.
+
+**From a local checkout (for development)**
+
+```sh
+dsh plugin --profile web add <absolute path to this directory>
 ```
 
 or through the Plugin Manager (`install_bundle` with the bundle directory as target). The plugin ships plain JavaScript for both halves, so installation runs no build step.
 
-After installing, refresh the Web page once; the entry appears on the next right-click.
+After installing, restart DeepSeek Harness once, then refresh the Web page; the entry appears on the next right-click.
 
 ## How the two halves talk
 

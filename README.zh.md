@@ -105,11 +105,21 @@ bundle 补丁挂载一行。在 profile 的 `cordis.patch.yml` 覆盖其 `config
 
 ## 安装
 
+**从 npm 安装（推荐）**
+
 ```sh
-dsh plugin install <本目录的绝对路径>
+dsh plugin --profile web add @sh-lsy/dsh-session-delete
 ```
 
-或通过插件管理器（`install_bundle`，target 为本目录）。**安装/更新后重启一次 DeepSeek Harness**，让 Host 加载记录器与路由；之后刷新页面，撤销图标即出现在助手消息上。
+把 `web` 换成你的 profile 名；DSH Desktop 请用应用内 **设置 → 插件**。安装或更新后**重启一次 DeepSeek Harness**，让 Host 加载记录器与路由；随后刷新页面，撤销图标即出现在助手消息上。
+
+**从本地目录安装（开发自检用）**
+
+```sh
+dsh plugin --profile web add <本目录的绝对路径>
+```
+
+也可通过插件管理器（`install_bundle`，target 为本目录）。两半都是原生 JavaScript，安装不跑构建。**安装/更新后重启一次 DeepSeek Harness**，之后刷新页面。
 
 ## 两半如何通信
 
