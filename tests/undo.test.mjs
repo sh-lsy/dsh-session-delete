@@ -14,7 +14,7 @@ import test from 'node:test'
 import { promisify } from 'node:util'
 
 import {
-  clearQueue, dataRootOf, executeRewind, listCandidates, locateWorkspace, messageContent, mountUndo, previewTurn, pruneShadowObjects, resolveRewind, resolveUndoConfig, revertTurn, runGit, snapshotTree, surfaceRangeBySeq, surfaceRewindRange, textOf, turnOfSeq,
+  affectedTurnsOf, clearQueue, dataRootOf, executeRewind, listCandidates, locateWorkspace, messageContent, mountUndo, previewTurn, previewTurns, pruneShadowObjects, resolveRewind, resolveUndoConfig, revertTurn, revertTurns, runGit, snapshotTree, surfaceRangeBySeq, surfaceRewindRange, textOf, turnOfSeq,
 } from '../undo-host.js'
 
 const execFileAsync = promisify(execFile)
@@ -682,6 +682,117 @@ test('forgetSession prevents queued turn snapshots from resurrecting after delet
     const res = { statusCode: 0, setHeader() {}, end(payload) { this.payload = payload } }
     await listRoute.handler(req, res, { principal: { kind: 'owner' } })
     assert.deepEqual(JSON.parse(res.payload).data.turns, [], 'no snapshot resurrected after forgetSession')
+  } finally {
+    await rm(work, { recursive: true, force: true })
+    await rm(data, { recursive: true, force: true })
+  }
+})
+
+test('affectedTurnsOf returns active surface turns from targetTurn onward, skipping markers', () => {
+  const events = [
+    { seq: 0, type: 'system/message', data: {} },
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'first' }] } },
+    { seq: 4, type: 'turn/start', data: { turn: 2 } },
+    { seq: 5, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'second' }] } },
+    { seq: 7, type: 'turn/start', data: { turn: 3 } },
+    { seq: 8, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '(empty message)' }] } },
+    { seq: 9, type: 'turn/start', data: { turn: 4 } },
+    { seq: 10, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'shadowed' }] } },
+  ]
+  // Only turns 1 and 2 remain on the live surface; marker (8) and shadowed (10) are excluded.
+  assert.deepEqual(affectedTurnsOf(events, [0, 2, 5, 8], 1), [1, 2])
+  assert.deepEqual(affectedTurnsOf(events, [0, 2, 5, 8], 2), [2])
+  assert.deepEqual(affectedTurnsOf(events, undefined, 1), [1])
+})
+
+test('revertTurns merges overlapping multi-turn edits, spares gap edits to unrelated files, and cancels net-zero changes', async () => {
+  const work = await mkdtemp(join(tmpdir(), 'dsh-undo-mt-work-'))
+  const data = await mkdtemp(join(tmpdir(), 'dsh-undo-mt-data-'))
+  try {
+    const ctx = { subprocess: makeSubprocess() }
+    const cfg = resolveUndoConfig({ dataRoot: data })
+    const sig = new AbortController().signal
+    const ws = await locateWorkspace(ctx, cfg, 'git', work, sig)
+    await writeFile(join(work, 'A.txt'), 'v0\n')
+    await writeFile(join(work, 'B.txt'), 'v0\n')
+    await writeFile(join(work, 'C.txt'), 'v0\n')
+    await writeFile(join(work, 'Z.txt'), 'z0\n')
+    const t1Start = await snapshotTree(ctx, cfg, 'git', ws, sig)
+    await writeFile(join(work, 'A.txt'), 'v1\n')
+    await writeFile(join(work, 'B.txt'), 'v1\n')
+    await writeFile(join(work, 'X.txt'), 'temp\n')
+    const t1End = await snapshotTree(ctx, cfg, 'git', ws, sig)
+    // User manually edits unrelated Z.txt between Turn 1 and Turn 2.
+    await writeFile(join(work, 'Z.txt'), 'z-user-mid\n')
+    const t2Start = await snapshotTree(ctx, cfg, 'git', ws, sig)
+    await writeFile(join(work, 'A.txt'), 'v2\n')
+    await writeFile(join(work, 'C.txt'), 'v2\n')
+    await rm(join(work, 'X.txt'))
+    const t2End = await snapshotTree(ctx, cfg, 'git', ws, sig)
+
+    const entries = [
+      { turn: 1, startTree: t1Start, endTree: t1End },
+      { turn: 2, startTree: t2Start, endTree: t2End },
+    ]
+    const preview = await previewTurns(ctx, cfg, 'git', ws, entries, sig)
+    assert.deepEqual(preview, [
+      { path: 'A.txt', action: 'restore', conflict: false },
+      { path: 'B.txt', action: 'restore', conflict: false },
+      { path: 'C.txt', action: 'restore', conflict: false },
+    ])
+    const result = await revertTurns(ctx, cfg, 'git', ws, entries, sig)
+    assert.deepEqual(result, { reverted: ['A.txt', 'B.txt', 'C.txt'], conflicts: [] })
+    assert.equal(await readFile(join(work, 'A.txt'), 'utf8'), 'v0\n')
+    assert.equal(await readFile(join(work, 'B.txt'), 'utf8'), 'v0\n')
+    assert.equal(await readFile(join(work, 'C.txt'), 'utf8'), 'v0\n')
+    assert.equal(await readFile(join(work, 'Z.txt'), 'utf8'), 'z-user-mid\n', 'unrelated gap edit preserved')
+    assert.equal(existsSync(join(work, 'X.txt')), false, 'net-zero created-then-deleted file stays absent')
+  } finally {
+    await rm(work, { recursive: true, force: true })
+    await rm(data, { recursive: true, force: true })
+  }
+})
+
+test('revertTurns skips a file edited manually in the gap between touching turns or after the last turn', async () => {
+  const work = await mkdtemp(join(tmpdir(), 'dsh-undo-gap-work-'))
+  const data = await mkdtemp(join(tmpdir(), 'dsh-undo-gap-data-'))
+  try {
+    const ctx = { subprocess: makeSubprocess() }
+    const cfg = resolveUndoConfig({ dataRoot: data })
+    const sig = new AbortController().signal
+    const ws = await locateWorkspace(ctx, cfg, 'git', work, sig)
+    await writeFile(join(work, 'gap.txt'), 'v0\n')
+    await writeFile(join(work, 'after.txt'), 'v0\n')
+    await writeFile(join(work, 'clean.txt'), 'v0\n')
+    const t1Start = await snapshotTree(ctx, cfg, 'git', ws, sig)
+    await writeFile(join(work, 'gap.txt'), 'v1\n')
+    await writeFile(join(work, 'clean.txt'), 'v1\n')
+    const t1End = await snapshotTree(ctx, cfg, 'git', ws, sig)
+    // User manually edits gap.txt between Turn 1 and Turn 2.
+    await writeFile(join(work, 'gap.txt'), 'user-gap\n')
+    const t2Start = await snapshotTree(ctx, cfg, 'git', ws, sig)
+    await writeFile(join(work, 'gap.txt'), 'v2\n')
+    await writeFile(join(work, 'after.txt'), 'v2\n')
+    const t2End = await snapshotTree(ctx, cfg, 'git', ws, sig)
+    // User manually edits after.txt after Turn 2 ended.
+    await writeFile(join(work, 'after.txt'), 'user-after\n')
+
+    const entries = [
+      { turn: 1, startTree: t1Start, endTree: t1End },
+      { turn: 2, startTree: t2Start, endTree: t2End },
+    ]
+    const preview = await previewTurns(ctx, cfg, 'git', ws, entries, sig)
+    assert.deepEqual(preview, [
+      { path: 'after.txt', action: 'restore', conflict: true, reason: 'modified-after' },
+      { path: 'clean.txt', action: 'restore', conflict: false },
+      { path: 'gap.txt', action: 'restore', conflict: true, reason: 'gap-modified' },
+    ])
+    const result = await revertTurns(ctx, cfg, 'git', ws, entries, sig)
+    assert.deepEqual(result, { reverted: ['clean.txt'], conflicts: ['after.txt', 'gap.txt'] })
+    assert.equal(await readFile(join(work, 'clean.txt'), 'utf8'), 'v0\n')
+    assert.equal(await readFile(join(work, 'gap.txt'), 'utf8'), 'v2\n', 'gap-modified path skipped')
+    assert.equal(await readFile(join(work, 'after.txt'), 'utf8'), 'user-after\n', 'after-modified path skipped')
   } finally {
     await rm(work, { recursive: true, force: true })
     await rm(data, { recursive: true, force: true })

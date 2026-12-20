@@ -24,6 +24,24 @@ composer /rewind → candidate picker (↑↓ / Enter / Esc)
 
 The delete entry sits directly below the built-in `归档会话` (Archive session) entry, in the danger colour.
 
+## Screenshots (mock demo data)
+
+All screenshots below were captured in an isolated test environment with a mock LLM and a synthetic `demo-project` workspace (no real user data).
+
+| Session context menu (Delete) | Workspace context menu (Batch cleanup) |
+|---|---|
+| ![Session context menu](https://raw.githubusercontent.com/sh-lsy/dsh-session-delete/main/docs/images/session-menu.png) | ![Workspace context menu](https://raw.githubusercontent.com/sh-lsy/dsh-session-delete/main/docs/images/workspace-menu.png) |
+
+| Rewind mode chooser | Multi-turn file preview (conflicts skipped in amber) |
+|---|---|
+| ![Rewind mode chooser](https://raw.githubusercontent.com/sh-lsy/dsh-session-delete/main/docs/images/rewind-modes.png) | ![Multi-turn file restore preview](https://raw.githubusercontent.com/sh-lsy/dsh-session-delete/main/docs/images/rewind-files-preview.png) |
+
+| After rewind (withdrawn turns hidden, prompt refilled) | Image & file attachments restored to composer |
+|---|---|
+| ![After rewind](https://raw.githubusercontent.com/sh-lsy/dsh-session-delete/main/docs/images/rewind-after.png) | ![Attachments restored to composer](https://raw.githubusercontent.com/sh-lsy/dsh-session-delete/main/docs/images/attachment-restore.png) |
+
+> Multi-turn example: Turn 2 modified `app.js`, `style.css`, and created `temp.log`; between turns the user manually edited unrelated `notes.md`; Turn 3 modified `app.js` again, created `utils.js`, deleted `temp.log`, and edited `conflict.txt`, then the user manually edited `conflict.txt` afterward. Rewinding from Turn 2 with "Conversation and files" restores `app.js` and `style.css`, removes `utils.js`, skips `conflict.txt` (preserving the manual edit), and leaves both the net-zero `temp.log` and the unrelated `notes.md` out of the plan.
+
 ## What it deletes
 
 Deletion is permanent; there is no trash. For the target Session only:
@@ -129,14 +147,16 @@ How it works (two halves):
 3. **Prompt restored** — the withdrawn message's text is put back into the
    composer (facade `setDraft`, with a DOM fallback) to edit and re-send.
 
-**Your latest code is safe.** File revert is conflict-aware: only files the turn
-changed are considered, and a file modified *after* the turn is skipped (left
-untouched); a file the turn never touched is never modified. Rewinding an old
-turn never clobbers newer work.
+**Your latest code is safe.** File revert uses **exact multi-turn union + conflict detection** (combining opencode / Antigravity range rewind with manual-edit protection):
+- Rewinding across multiple active turns takes the union of each turn's own `[startTree, endTree]` diffs — unrelated files edited manually between turns are never touched.
+- Overlapping files modified by multiple turns restore back to their earliest turn's `startTree`; net-zero changes (e.g., created in Turn 2 and deleted in Turn 3) are omitted without false conflicts.
+- A file modified manually in an inter-turn gap, modified after the last turn, or representing a nested git repo (gitlink) is flagged in amber and **skipped**.
+- Any turn missing a snapshot in the span is surfaced explicitly in the preview and command outcome instead of failing silently.
 
 Snapshots use a **shadow git repository** under the plugin data root (the
 opencode approach), so file restore works for **git and non-git workspaces alike**
-and never touches your own repository. `.gitignore` and `snapshotExcludes` (heavy
+and never touches your own repository. `core.autocrlf` is forced to `false` so
+LF/CRLF line endings round-trip byte-for-byte. `.gitignore` and `snapshotExcludes` (heavy
 dirs like `node_modules`) are respected. A running turn is stopped before
 rewinding; subagent sessions are rewind-inert. Limits: snapshots are recorded
 from install/restart onward and purged after `retentionDays`; a message already
@@ -192,7 +212,7 @@ The Web half (`client.js`) is a hand-written Client bundle in the `__ModuleLoade
 
 ```sh
 node tests/host.test.mjs      # delete / batch + route/command registration (28 tests)
-node tests/undo.test.mjs      # rewind planning, real git/non-git conflict-aware restore (26 tests)
+node tests/undo.test.mjs      # multi-turn rewind planning, real git/non-git conflict-aware restore (29 tests)
 node tests/client.test.mjs    # chat-visibility cut derivation + hiding + tokens (16 tests)
 ```
 

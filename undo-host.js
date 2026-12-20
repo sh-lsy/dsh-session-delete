@@ -127,6 +127,9 @@ export async function locateWorkspace(ctx, config, executable, cwd, signal) {
     if (init.exitCode !== 0) throw new Error(`git init shadow failed: ${init.stderr.trim()}`)
     await runGit(ctx, config, executable, ['config', 'core.bare', 'false'], { cwd: gitDir, env: { GIT_DIR: gitDir }, signal })
   }
+  // Preserve exact line endings across snapshots/restores even when Windows
+  // system gitconfig defaults core.autocrlf=true.
+  await runGit(ctx, config, executable, ['config', 'core.autocrlf', 'false'], { cwd: gitDir, env: { GIT_DIR: gitDir }, signal })
   // Rewrite excludes on every locate so a config change takes effect without
   // re-initializing the shadow repo.
   await mkdir(join(gitDir, 'info'), { recursive: true })
@@ -171,56 +174,125 @@ async function currentOid(ctx, config, executable, workspace, path, signal) {
 }
 
 /**
- * Classify the turn's changed paths into a revert plan and conflicts, writing
- * nothing. A non-blob tree entry (gitlink/submodule `commit`, nested `tree`) is a
- * conflict — it cannot be safely restored/removed file-by-file (a directory rm
- * would throw EISDIR). A file modified after the turn is also a conflict.
- * @returns {plan: [{path, startOid}], conflicts: [path]}.
+ * Collect the active turns affected when rewinding from `targetTurn` onward.
+ *
+ * Uses the live surface node set so turns already shadowed by an earlier rewind
+ * or compaction are excluded. Rewind marker placeholder messages are ignored.
+ * Falls back to `[targetTurn]` when no surface node set is available.
  */
-async function classifyTurn(ctx, config, executable, workspace, startTree, endTree, signal) {
-  const diff = await runGit(ctx, config, executable, ['diff', '--name-only', '-z', startTree, endTree], { cwd: workspace.root, env: workspace.env, signal })
-  if (diff.exitCode !== 0) throw new Error(`git diff failed: ${diff.stderr.trim()}`)
-  const paths = diff.stdout.split('\0').filter(Boolean)
-  const plan = []
-  const conflicts = []
-  for (const path of paths) {
-    const endEntry = await treeEntry(ctx, config, executable, workspace, endTree, path, signal)
-    const startEntry = await treeEntry(ctx, config, executable, workspace, startTree, path, signal)
-    if ((endEntry !== null && endEntry.type !== 'blob') || (startEntry !== null && startEntry.type !== 'blob')) {
-      conflicts.push(path)
+export function affectedTurnsOf(events, surfaceNodes, targetTurn) {
+  if (targetTurn === undefined) return []
+  if (!Array.isArray(surfaceNodes) && !(surfaceNodes instanceof Set)) return [targetTurn]
+  const surface = surfaceNodes instanceof Set ? surfaceNodes : new Set(surfaceNodes)
+  const turns = new Set([targetTurn])
+  let currentTurn
+  for (const event of events) {
+    if (event.type === 'turn/start') {
+      currentTurn = event.data?.turn
       continue
     }
-    const endOid = endEntry?.oid ?? null
-    const startOid = startEntry?.oid ?? null
-    const curOid = await currentOid(ctx, config, executable, workspace, path, signal)
-    const unchangedSinceTurn = endOid !== null ? curOid === endOid : curOid === null
-    if (!unchangedSinceTurn) {
-      conflicts.push(path)
-      continue
-    }
-    plan.push({ path, startOid })
+    if (event.type !== 'user/message' || event.data?.source?.kind !== 'user') continue
+    if (!surface.has(event.seq)) continue
+    if (currentTurn === undefined || currentTurn < targetTurn) continue
+    const text = textOf(event.data.content).replace(/\s+/gu, ' ').trim()
+    if (text === MARKER_TEXT || text === '[rewound]') continue
+    turns.add(currentTurn)
   }
-  return { plan, conflicts }
+  return [...turns].sort((left, right) => left - right)
 }
 
 /**
- * Conflict-aware revert of one turn's own file changes.
+ * Classify file changes across one or more ascending turn snapshots without
+ * writing anything to disk.
  *
- * The whole plan is classified before anything is written, so a gitlink or a
- * later-modified file is skipped up front and never triggers a mid-revert failure.
- * Only files the turn changed and whose current content still equals the turn's
- * end state are reverted; everything else is left untouched.
+ * Exact multi-turn union (scheme B+):
+ *   - Only paths changed inside a turn's own `[startTree, endTree]` diff enter
+ *     the candidate set, so user edits to unrelated files between turns are
+ *     never touched.
+ *   - A path modified by multiple turns restores back to its earliest turn's
+ *     `startTree` state, provided:
+ *       1. every record for that path is a regular blob (no gitlink/nested tree),
+ *       2. no inter-turn gap edit changed it between consecutive touching turns
+ *          (`prev.endOid === next.startOid`), and
+ *       3. the file on disk still matches its last touching turn's `endOid`.
+ *   - Paths whose net change across the span is empty (`first.startOid === last.endOid`)
+ *     are omitted so e.g. create-in-T1 + delete-in-T2 never shows a false conflict.
+ * @returns {plan: [{path, action, restoreTree}], files: [{path, action, conflict, reason?}], conflicts: [path]}.
+ */
+async function classifyTurns(ctx, config, executable, workspace, turnEntries, signal) {
+  const byPath = new Map()
+  for (const entry of turnEntries) {
+    if (!entry?.startTree || !entry?.endTree || entry.startTree === entry.endTree) continue
+    const diff = await runGit(ctx, config, executable, ['diff', '--name-only', '-z', entry.startTree, entry.endTree], { cwd: workspace.root, env: workspace.env, signal })
+    if (diff.exitCode !== 0) throw new Error(`git diff failed: ${diff.stderr.trim()}`)
+    const paths = diff.stdout.split('\0').filter(Boolean)
+    for (const path of paths) {
+      const startEntry = await treeEntry(ctx, config, executable, workspace, entry.startTree, path, signal)
+      const endEntry = await treeEntry(ctx, config, executable, workspace, entry.endTree, path, signal)
+      const list = byPath.get(path) ?? []
+      list.push({ turn: entry.turn, startTree: entry.startTree, startEntry, endEntry })
+      byPath.set(path, list)
+    }
+  }
+  const plan = []
+  const files = []
+  const conflicts = []
+  const sortedPaths = [...byPath.keys()].sort((left, right) => left.localeCompare(right))
+  for (const path of sortedPaths) {
+    const records = byPath.get(path)
+    const first = records[0]
+    const last = records[records.length - 1]
+    const nonBlob = records.some(rec => (rec.startEntry !== null && rec.startEntry.type !== 'blob') || (rec.endEntry !== null && rec.endEntry.type !== 'blob'))
+    const firstStartOid = first.startEntry?.type === 'blob' ? first.startEntry.oid : null
+    const lastEndOid = last.endEntry?.type === 'blob' ? last.endEntry.oid : null
+    const action = firstStartOid !== null ? 'restore' : 'remove'
+    if (nonBlob) {
+      conflicts.push(path)
+      files.push({ path, action, conflict: true, reason: 'non-blob' })
+      continue
+    }
+    if (firstStartOid === lastEndOid) {
+      // Net change across the withdrawn turns cancels out (e.g. created then deleted,
+      // or changed then reverted back); skip silently without a false conflict.
+      continue
+    }
+    let gapModified = false
+    for (let index = 1; index < records.length; index++) {
+      const prevEnd = records[index - 1].endEntry?.oid ?? null
+      const nextStart = records[index].startEntry?.oid ?? null
+      if (prevEnd !== nextStart) { gapModified = true; break }
+    }
+    if (gapModified) {
+      conflicts.push(path)
+      files.push({ path, action, conflict: true, reason: 'gap-modified' })
+      continue
+    }
+    const curOid = await currentOid(ctx, config, executable, workspace, path, signal)
+    const unchangedSinceTurn = lastEndOid !== null ? curOid === lastEndOid : curOid === null
+    if (!unchangedSinceTurn) {
+      conflicts.push(path)
+      files.push({ path, action, conflict: true, reason: 'modified-after' })
+      continue
+    }
+    plan.push({ path, action, restoreTree: first.startTree })
+    files.push({ path, action, conflict: false })
+  }
+  return { plan, files, conflicts }
+}
+
+/**
+ * Conflict-aware revert across one or more ascending turn snapshots.
  * @returns reverted paths and skipped conflict paths.
  */
-export async function revertTurn(ctx, config, executable, workspace, startTree, endTree, signal) {
-  const { plan, conflicts } = await classifyTurn(ctx, config, executable, workspace, startTree, endTree, signal)
+export async function revertTurns(ctx, config, executable, workspace, turnEntries, signal) {
+  const { plan, conflicts } = await classifyTurns(ctx, config, executable, workspace, turnEntries, signal)
   const scratch = await mkdtemp(join(workspace.objects, 'revert-'))
   const reverted = []
   try {
     const env = { ...workspace.env, GIT_INDEX_FILE: join(scratch, 'index') }
-    for (const { path, startOid } of plan) {
-      if (startOid !== null) {
-        const checkout = await runGit(ctx, config, executable, ['checkout', startTree, '--', path], { cwd: workspace.root, env, signal })
+    for (const { path, action, restoreTree } of plan) {
+      if (action === 'restore') {
+        const checkout = await runGit(ctx, config, executable, ['checkout', restoreTree, '--', path], { cwd: workspace.root, env, signal })
         if (checkout.exitCode !== 0) throw new Error(`git checkout ${path} failed: ${checkout.stderr.trim()}`)
       } else {
         await rm(join(workspace.root, path), { force: true })
@@ -233,29 +305,26 @@ export async function revertTurn(ctx, config, executable, workspace, startTree, 
   return { reverted, conflicts }
 }
 
+/** Dry-run file impact across one or more ascending turn snapshots. */
+export async function previewTurns(ctx, config, executable, workspace, turnEntries, signal) {
+  const { files } = await classifyTurns(ctx, config, executable, workspace, turnEntries, signal)
+  return files
+}
+
 /**
- * Dry-run file impact of rewinding one turn: the files it changed, the revert
- * action (restore content / remove a turn-added file), and whether each is a
- * conflict (a non-blob gitlink/nested tree, or modified after the turn). Touches
- * nothing.
- * @returns one {path, action, conflict} entry per changed file.
+ * Conflict-aware revert of one turn's own file changes.
+ * Kept for single-turn callers and existing unit tests.
+ */
+export async function revertTurn(ctx, config, executable, workspace, startTree, endTree, signal) {
+  return revertTurns(ctx, config, executable, workspace, [{ turn: 0, startTree, endTree }], signal)
+}
+
+/**
+ * Dry-run file impact of rewinding one turn. Touches nothing.
+ * Kept for single-turn callers and existing unit tests.
  */
 export async function previewTurn(ctx, config, executable, workspace, startTree, endTree, signal) {
-  const diff = await runGit(ctx, config, executable, ['diff', '--name-only', '-z', startTree, endTree], { cwd: workspace.root, env: workspace.env, signal })
-  if (diff.exitCode !== 0) throw new Error(`git diff failed: ${diff.stderr.trim()}`)
-  const paths = diff.stdout.split('\0').filter(Boolean)
-  const files = []
-  for (const path of paths) {
-    const endEntry = await treeEntry(ctx, config, executable, workspace, endTree, path, signal)
-    const startEntry = await treeEntry(ctx, config, executable, workspace, startTree, path, signal)
-    const nonBlob = (endEntry !== null && endEntry.type !== 'blob') || (startEntry !== null && startEntry.type !== 'blob')
-    const endOid = endEntry?.type === 'blob' ? endEntry.oid : null
-    const startOid = startEntry?.type === 'blob' ? startEntry.oid : null
-    const curOid = nonBlob ? null : await currentOid(ctx, config, executable, workspace, path, signal)
-    const unchangedSinceTurn = endOid !== null ? curOid === endOid : curOid === null
-    files.push({ path, action: startOid !== null ? 'restore' : 'remove', conflict: nonBlob || !unchangedSinceTurn })
-  }
-  return files
+  return previewTurns(ctx, config, executable, workspace, [{ turn: 0, startTree, endTree }], signal)
 }
 
 /** Join the text blocks of a message content array. */
@@ -450,7 +519,7 @@ export function mountUndo(ctx, config) {
       const result = await executeRewind(ctx, config, executable, snapshots, agent, targetSeq, mode, invocation.signal)
       if (result.code !== undefined) return { kind: 'error', text: result.message ?? result.code }
       const fileSummary = result.fileSnapshot
-        ? ` Reverted ${result.reverted.length} file(s), skipped ${result.conflicts.length} conflict(s).`
+        ? ` Reverted ${result.reverted.length} file(s), skipped ${result.conflicts.length} conflict(s).${result.missingTurns?.length ? ` Missing snapshot for turn(s): ${result.missingTurns.join(', ')}.` : ''}`
         : ' Conversation only.'
       return { kind: 'success', text: `Rewound to message @${targetSeq}.${fileSummary}`, sourceEventSeq: result.markerSeq }
     } catch (error) {
@@ -660,16 +729,32 @@ export async function executeRewind(ctx, config, executable, snapshots, agent, t
 
   let reverted = []
   let conflicts = []
+  let missingTurns = []
   let fileSnapshot = false
   if (effectiveMode === 'both' && turn !== undefined) {
-    const snapshot = snapshots.get(`${sessionId}#${turn}`)
-    if (snapshot?.startTree != null && snapshot?.endTree != null) {
+    const turns = affectedTurnsOf(events, session.surface.nodes, turn)
+    const turnEntries = []
+    let cwd
+    for (const currentTurn of turns) {
+      const snapshot = snapshots.get(`${sessionId}#${currentTurn}`)
+      if (snapshot?.startTree != null && snapshot?.endTree != null) {
+        if (cwd === undefined) cwd = snapshot.cwd
+        if (snapshot.cwd === cwd) {
+          turnEntries.push({ turn: currentTurn, startTree: snapshot.startTree, endTree: snapshot.endTree })
+        } else {
+          missingTurns.push(currentTurn)
+        }
+      } else {
+        missingTurns.push(currentTurn)
+      }
+    }
+    if (turnEntries.length > 0) {
       const exe = await executable()
       if (exe !== null) {
         const workSignal = signal ?? new AbortController().signal
-        const workspace = await locateWorkspace(ctx, config, exe, snapshot.cwd, workSignal)
+        const workspace = await locateWorkspace(ctx, config, exe, cwd, workSignal)
         if (workspace !== null) {
-          const result = await revertTurn(ctx, config, exe, workspace, snapshot.startTree, snapshot.endTree, workSignal)
+          const result = await revertTurns(ctx, config, exe, workspace, turnEntries, workSignal)
           reverted = result.reverted
           conflicts = result.conflicts
           fileSnapshot = true
@@ -690,16 +775,17 @@ export async function executeRewind(ctx, config, executable, snapshots, agent, t
     surfaceOp: { op: 'replace', startSeq: range.startSeq, endSeq: range.endSeq },
     sourceEventSeqs: range.shadowed,
   })
-  ctx.logger.info('session-undo: rewound %s to seq %d (turn %s, %d files reverted, %d conflicts)', sessionId, targetSeq, turn, reverted.length, conflicts.length)
-  return { markerSeq: markerEvent.seq, prompt, turn, reverted, conflicts, fileSnapshot }
+  ctx.logger.info('session-undo: rewound %s to seq %d (turn %s, %d files reverted, %d conflicts, missing snapshots %j)', sessionId, targetSeq, turn, reverted.length, conflicts.length, missingTurns)
+  return { markerSeq: markerEvent.seq, prompt, turn, reverted, conflicts, missingTurns, fileSnapshot }
 }
 
 /**
  * Preview the file impact of rewinding to a target seq (mode 'both' confirmation).
- * Resolves the target's turn, reads its snapshot, and dry-runs the conflict-aware
- * diff. Returns no files when there is no snapshot (conversation-only fallback).
+ * Resolves the target turn through the latest active turn, merges per-turn
+ * snapshots, and dry-runs the conflict-aware plan. Returns no files when no
+ * snapshot covers the span (conversation-only fallback).
  * @param body - `{ sessionId, seq }`.
- * @returns `{ fileSnapshot, files: [{path, action, conflict}] }`.
+ * @returns `{ fileSnapshot, files: [{path, action, conflict, reason?}], missingTurns }`.
  */
 export async function previewRewind(ctx, config, executable, snapshots, body) {
   const sessionId = body.sessionId
@@ -716,16 +802,32 @@ export async function previewRewind(ctx, config, executable, snapshots, body) {
     try { events = observed.events } finally { observed[Symbol.dispose]?.() }
   }
   const turn = turnOfSeq(events, seq)
-  const empty = { ok: true, data: { fileSnapshot: false, files: [] } }
+  const empty = { ok: true, data: { fileSnapshot: false, files: [], missingTurns: [] } }
   if (turn === undefined) return empty
-  const snapshot = snapshots.get(`${sessionId}#${turn}`)
-  if (snapshot?.startTree == null || snapshot?.endTree == null) return empty
+  const turns = affectedTurnsOf(events, live?.surface?.nodes, turn)
+  const turnEntries = []
+  const missingTurns = []
+  let cwd
+  for (const currentTurn of turns) {
+    const snapshot = snapshots.get(`${sessionId}#${currentTurn}`)
+    if (snapshot?.startTree != null && snapshot?.endTree != null) {
+      if (cwd === undefined) cwd = snapshot.cwd
+      if (snapshot.cwd === cwd) {
+        turnEntries.push({ turn: currentTurn, startTree: snapshot.startTree, endTree: snapshot.endTree })
+      } else {
+        missingTurns.push(currentTurn)
+      }
+    } else {
+      missingTurns.push(currentTurn)
+    }
+  }
+  if (turnEntries.length === 0) return { ok: true, data: { fileSnapshot: false, files: [], missingTurns } }
   const exe = await executable()
   if (exe === null) return empty
-  const workspace = await locateWorkspace(ctx, config, exe, snapshot.cwd, new AbortController().signal)
+  const workspace = await locateWorkspace(ctx, config, exe, cwd, new AbortController().signal)
   if (workspace === null) return empty
-  const files = await previewTurn(ctx, config, exe, workspace, snapshot.startTree, snapshot.endTree, new AbortController().signal)
-  return { ok: true, data: { fileSnapshot: true, files } }
+  const files = await previewTurns(ctx, config, exe, workspace, turnEntries, new AbortController().signal)
+  return { ok: true, data: { fileSnapshot: true, files, missingTurns } }
 }
 
 /** The constant marker content; such rows are rewind markers, not candidates. */

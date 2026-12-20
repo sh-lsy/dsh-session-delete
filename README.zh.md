@@ -16,6 +16,24 @@
 
 「删除会话」位于内置「归档会话」正下方，红色危险样式。
 
+## 使用截图（模拟数据演示）
+
+以下截图均在隔离测试环境中配合模拟 LLM 与示例项目 `demo-project` 采集，不含任何真实数据。
+
+| 会话右键删除 | 工作区批量清理 |
+|---|---|
+| ![会话右键删除菜单](https://raw.githubusercontent.com/sh-lsy/dsh-session-delete/main/docs/images/session-menu.png) | ![工作区右键批量清理菜单](https://raw.githubusercontent.com/sh-lsy/dsh-session-delete/main/docs/images/workspace-menu.png) |
+
+| 回退模式选择 | 多轮文件还原预览（冲突标琥珀黄跳过） |
+|---|---|
+| ![回退模式选择弹窗](https://raw.githubusercontent.com/sh-lsy/dsh-session-delete/main/docs/images/rewind-modes.png) | ![多轮文件还原预览清单](https://raw.githubusercontent.com/sh-lsy/dsh-session-delete/main/docs/images/rewind-files-preview.png) |
+
+| 回退完成后（隐藏被撤轮次、回填提示词） | 图片与文件附件一并恢复到输入框 |
+|---|---|
+| ![回退完成后状态](https://raw.githubusercontent.com/sh-lsy/dsh-session-delete/main/docs/images/rewind-after.png) | ![附件与提示词恢复到输入框](https://raw.githubusercontent.com/sh-lsy/dsh-session-delete/main/docs/images/attachment-restore.png) |
+
+> 多轮演示说明：示例会话中 Turn 2 改了 `app.js`、`style.css` 并新建 `temp.log`；两轮之间用户在编辑器手改了无关文件 `notes.md`；Turn 3 再次改了 `app.js`、新建 `utils.js`、删除 `temp.log`、改了 `conflict.txt`，回合结束后用户又手改了 `conflict.txt`。从 Turn 2 点 ↶ 选择「回退对话和文件」后，预览会准确还原 `app.js` / `style.css`、删除 `utils.js`、跳过 `conflict.txt`（保留手动改动），而净变化为零的 `temp.log` 与轮次间隙修改的 `notes.md` 都不会出现在清单中且不受影响。
+
 ## 删除会清除什么
 
 删除是永久的，没有回收站。仅针对目标会话：
@@ -69,9 +87,13 @@
 2. **渲染转录**：客户端包裹 chat 视图构建器，把被撤回的行隐藏（DSH 的表面替换本身只切模型上下文）。隐藏区间从持久的回退命令节点推导，**刷新页面后仍生效**。
 3. **回填提示词**：把被撤消息的文本放回输入框（facade `setDraft`，DOM 兜底），可编辑重发。
 
-**你的最新代码是安全的**：文件还原是冲突感知的——只考虑该轮改过的文件，且该轮**之后**被改过的文件跳过（保持不动）；该轮没碰过的文件绝不修改。回退旧轮次不会覆盖你后来的工作。
+**你的最新代码是安全的**：文件还原采用**跨轮次精确合并 + 冲突感知**（兼顾 opencode / Antigravity 的区间回退直觉与手动改动保护）：
+- 一次撤回多轮（例如跳回 Turn 2，连同 Turn 3 一起撤）时，只取**每一轮自身 `[startTree, endTree]` 真正改过的路径并集**——你在两轮空档手改的无关文件绝不会被碰；
+- 同一文件被多轮修改时，还原到最早一轮的 `startTree` 状态；净变化为零（如某轮新建、后轮删除）的文件自动忽略不报假冲突；
+- 如果同一文件在**轮次间隙**被手动修改、在**最后一轮结束后**被修改，或是嵌套 git 目录（gitlink），一律标为**琥珀黄跳过**，绝不覆盖你的手动工作；
+- 若区间内某轮恰好缺少快照，弹窗会明确提醒，不静默盲还原。
 
-快照采用**影子 git 仓库**（opencode 的做法），建在插件数据目录下，因此 **git 与非 git 工作区都能还原文件**，且绝不碰你自己的仓库。尊重 `.gitignore` 与 `snapshotExcludes`（node_modules 等重目录）。运行中的轮次会先停止再回退；子代理会话不支持回退。限制：快照从安装/重启后开始记录、按 `retentionDays` 清理；已被压缩（compaction）遮掉的消息无法回退到它（已不在模型上下文）；嵌套 git 目录按 gitlink 记录（不逐文件）。
+快照采用**影子 git 仓库**（opencode 的做法），建在插件数据目录下，因此 **git 与非 git 工作区都能还原文件**，且绝不碰你自己的仓库；初始化时显式设置 `core.autocrlf = false`，原字节保留 LF/CRLF 换行符。尊重 `.gitignore` 与 `snapshotExcludes`（node_modules 等重目录）。运行中的轮次会先停止再回退；子代理会话不支持回退。限制：快照从安装/重启后开始记录、按 `retentionDays` 清理；已被压缩（compaction）遮掉的消息无法回退到它（已不在模型上下文）；嵌套 git 目录按 gitlink 记录（不逐文件）。
 
 转录隐藏与用户行挂载用的是 DSH 私有接缝：均做形状校验并在卸载时还原，DSH 升级时优雅降级（模型回退+文件还原+提示词回填仍工作），不会弄坏插件或连累删除功能。
 
@@ -138,7 +160,7 @@ dsh plugin --profile web add <本目录的绝对路径>
 
 ```sh
 node tests/host.test.mjs   # 删除/批量 + 路由/命令注册（28 项）
-node tests/undo.test.mjs   # 回退规划、真实 git/非 git 冲突感知还原（26 项）
+node tests/undo.test.mjs   # 多轮回退规划、真实 git/非 git 冲突感知还原（29 项）
 node tests/client.test.mjs # chat 可见性区间推导 + 隐藏 + token（16 项）
 ```
 

@@ -805,8 +805,12 @@ const UNDO_DICT = {
     'dialog.modeBothHint': '撤回对话，并还原其间改过的文件',
     'dialog.steeringNote': '这是轮次中途的插话（steering），文件快照按整轮记录，无法精确对应到插话点。',
     'dialog.steeringBothDisabled': '插话目标仅支持回退对话，不还原文件',
-    'dialog.filesTitle': '将还原以下文件（之后被改过的会跳过）',
-    'dialog.filesEmpty': '没有该轮的文件快照，将仅回退对话',
+    'dialog.filesTitle': '将还原以下文件（之后或轮次间被改过的会跳过）',
+    'dialog.filesMissingTurns': '注意：轮次 {turns} 缺少快照，仅处理有快照的轮次改动',
+    'dialog.conflictGap': '轮次间隙被手动修改，已跳过',
+    'dialog.conflictAfter': '轮次结束后被修改，已跳过',
+    'dialog.conflictNonBlob': '嵌套 git 目录（gitlink），已跳过',
+    'dialog.filesEmpty': '没有相关轮次的文件快照，将仅回退对话',
     'dialog.loading': '正在加载文件清单…',
     'dialog.fileRestore': '还原',
     'dialog.fileRemove': '删除',
@@ -845,8 +849,12 @@ const UNDO_DICT = {
     'dialog.modeBothHint': 'Withdraw the conversation and revert the files changed in between',
     'dialog.steeringNote': 'This is a mid-turn steering message; file snapshots are recorded per whole turn and cannot be matched to the steering point precisely.',
     'dialog.steeringBothDisabled': 'Steering targets support conversation-only rewind, not file restore',
-    'dialog.filesTitle': 'These files will be reverted (later-modified ones are skipped)',
-    'dialog.filesEmpty': 'No file snapshot for this turn; only the conversation will be rewound',
+    'dialog.filesTitle': 'These files will be reverted (modified afterward or between turns are skipped)',
+    'dialog.filesMissingTurns': 'Note: turn(s) {turns} lack snapshots; only snapshotted turns are included',
+    'dialog.conflictGap': 'Modified manually between turns; skipped',
+    'dialog.conflictAfter': 'Modified after the turn; skipped',
+    'dialog.conflictNonBlob': 'Nested git directory (gitlink); skipped',
+    'dialog.filesEmpty': 'No file snapshots for these turns; only the conversation will be rewound',
     'dialog.loading': 'Loading file list…',
     'dialog.fileRestore': 'restore',
     'dialog.fileRemove': 'remove',
@@ -1007,7 +1015,12 @@ function UndoDialog(props) {
     let preview
     try { preview = await post('/session-undo/preview', { sessionId: request.sessionId, seq: request.seq }) } catch { preview = null }
     const ok = preview?.ok === true
-    setPhase({ kind: 'files', files: ok ? preview.data.files : [], fileSnapshot: ok && preview.data.fileSnapshot === true })
+    setPhase({
+      kind: 'files',
+      files: ok ? preview.data.files : [],
+      fileSnapshot: ok && preview.data.fileSnapshot === true,
+      missingTurns: ok && Array.isArray(preview.data.missingTurns) ? preview.data.missingTurns : [],
+    })
   }
 
   const footer = (() => {
@@ -1050,12 +1063,21 @@ function UndoDialog(props) {
         React.createElement('span', { className: 'su-mode-title' }, t2('dialog.modeBoth')),
         React.createElement('span', { className: 'su-mode-hint' }, steering ? t2('dialog.steeringBothDisabled') : t2('dialog.modeBothHint')))))
   } else if (phase.kind === 'files') {
+    if (Array.isArray(phase.missingTurns) && phase.missingTurns.length > 0) {
+      children.push(React.createElement('div', { key: 'files-missing', className: 'su-error' },
+        t2('dialog.filesMissingTurns').replace('{turns}', phase.missingTurns.map(t => `#${t}`).join(', '))))
+    }
     if (!phase.fileSnapshot || phase.files.length === 0) {
       children.push(React.createElement('div', { key: 'files-empty', className: 'su-notice' }, t2('dialog.filesEmpty')))
     } else {
       children.push(React.createElement('div', { key: 'files-title', className: 'su-text', style: { fontWeight: 500 } }, t2('dialog.filesTitle')))
+      const conflictHint = (reason) => reason === 'gap-modified'
+        ? t2('dialog.conflictGap')
+        : reason === 'non-blob'
+          ? t2('dialog.conflictNonBlob')
+          : t2('dialog.conflictAfter')
       children.push(React.createElement('div', { key: 'files-list', className: 'su-files' },
-        phase.files.map((file, index) => React.createElement('div', { key: index, className: `su-file${file.conflict ? ' su-file-conflict' : ''}` },
+        phase.files.map((file, index) => React.createElement('div', { key: index, className: `su-file${file.conflict ? ' su-file-conflict' : ''}`, title: file.conflict ? conflictHint(file.reason) : file.path },
           React.createElement('span', { className: 'su-file-action' }, file.conflict ? t2('dialog.fileConflict') : (file.action === 'remove' ? t2('dialog.fileRemove') : t2('dialog.fileRestore'))),
           React.createElement('span', { className: 'su-file-path', title: file.path }, file.path)))))
     }
