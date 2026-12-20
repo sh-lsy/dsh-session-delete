@@ -111,7 +111,7 @@ bundle 补丁挂载一行。在 profile 的 `cordis.patch.yml` 覆盖其 `config
 dsh plugin --profile web add @sh-lsy/dsh-session-delete
 ```
 
-把 `web` 换成你的 profile 名；DSH Desktop 请用应用内 **设置 → 插件**。安装或更新后**重启一次 DeepSeek Harness**，让 Host 加载记录器与路由；随后刷新页面，撤销图标即出现在助手消息上。
+把 `web` 换成你的 profile 名；DSH Desktop 请用应用内 **设置 → 插件**。安装或更新后**重启一次 DeepSeek Harness**，让 Host 加载记录器与路由；随后刷新页面，撤销图标即出现在用户消息上（也可在输入框使用 `/rewind`）。
 
 **从本地目录安装（开发自检用）**
 
@@ -123,26 +123,26 @@ dsh plugin --profile web add <本目录的绝对路径>
 
 ## 两半如何通信
 
-- Host：监听 `turn/start`/`turn/end` 打快照（私有 git 对象库，不动仓库 index/refs）；注册 `/rewind` 命令（append 表面替换标记切模型上下文 + 冲突感知还原文件）；owner-only 路由 `POST /session-delete/inspect|delete|batch-inspect|batch-delete` 与 `POST /session-undo/preview|candidates|snapshots|purge|clear-queue`。
+- Host：监听 `turn/start`/`turn/end` 打快照（私有 git 对象库，不动仓库 index/refs）；注册 `/rewind` 命令（append 表面替换标记切模型上下文 + 冲突感知还原文件）；owner-only 路由 `POST /session-delete/inspect|delete|batch-inspect|batch-delete` 与 `POST /session-undo/preview|candidates|message-content|snapshots|purge|clear-queue`。
 - Web：注册会话/工作区右键菜单与 `shell.overlay` 确认弹窗；接管用户/steering 行组件挂 ↶；包裹 chat 视图构建器按命令节点推导的区间隐藏被撤行。点 ↶ 或 `/rewind` 选目标与模式后执行 `/rewind @<seq> chat|both`，读命令实际 outcome 判成败，再经输入面 `setDraft`（DOM 兜底）回填提示词。全程同一会话，不分叉。
 
 ## 已知限制
 
 - 共享附件默认不删（官方无引用计数回收）；深度清理仅删无人引用者。
 - 撤销用影子 git 仓库，git/非 git 工作区均可；快照自安装/重启起记录，按 retentionDays 自动清理元数据**并 git gc 回收对应对象**，删除会话时一并清除其快照与对象。嵌套 git 目录（gitlink）无法逐文件还原，列为冲突跳过。
-- 回退用表面替换切模型上下文 + 客户端隐藏转录（同一会话；持久日志保留被撤轮次）；只还原该轮自己的改动，之后被改过的文件跳过。已被压缩遮掉的消息无法回退到它。steering 插话目标仅支持回退对话。回退带附件的消息会把**文本与附件一并恢复到输入框**（opencode 式；图片走会话附件读取 API、文件走认证文件路由；纯附件消息同样恢复）。超过 50 MiB 显示上限的文件或附件 API 不可用时降级为可见提示，不令回退失败。
+- 回退用表面替换切模型上下文 + 客户端隐藏转录（同一会话；持久日志保留被撤轮次）；只还原该轮自己的改动，之后被改过的文件跳过。已被压缩遮掉的消息无法回退到它。steering 插话目标仅支持回退对话。回退带附件的消息会把**文本与附件一并恢复到输入框**（opencode 式；图片与文件统一走由附件 provider 路径派生的认证 `api/file?path=...` 相对路由；纯附件消息同样恢复）。超过 50 MiB 显示上限的文件或附件 API 不可用时降级为可见提示，不令回退失败。
 - 早期 prepare 路径写入的旧 `[rewound]` 标记无命令节点，升级后其被撤行可能重新显示（模型上下文仍已切）；新回退均走命令节点，刷新后仍隐藏。
 - ↶ 通过接管用户/steering 行组件挂载（私有接缝，形状校验+卸载还原）；转录隐藏包裹 chat 视图构建器（亦私有）。DSH 升级改变其形状时优雅降级。
 
 ## 开发
 
 ```sh
-node tests/host.test.mjs   # 删除/批量 + 路由/命令注册（25 项）
-node tests/undo.test.mjs   # 回退规划、真实 git/非 git 冲突感知还原（25 项）
-node tests/client.test.mjs # chat 可见性区间推导 + 隐藏（15 项）
+node tests/host.test.mjs   # 删除/批量 + 路由/命令注册（28 项）
+node tests/undo.test.mjs   # 回退规划、真实 git/非 git 冲突感知还原（26 项）
+node tests/client.test.mjs # chat 可见性区间推导 + 隐藏 + token（16 项）
 ```
 
-`engines.dsh` 为 `>=0.3.0-rc.1 <0.4.0`：DSH 仅凭它判定兼容性。该范围是在 DSH 0.3.0-rc.1 上实测后上调的（三套测试全过，`dsh.client.inject` 的接缝全部存在）。若 DSH 变更改变了私有 chat/行接缝的形状，接缝优雅降级并输出控制台警告，删除功能不受影响。实测更新的 DSH minor 后再次上调上界并重跑三套测试。此前设过 `DSH_HOME` 的安装，其撤销快照仍留在旧的 `~/.dsh/session-undo` 默认位置；把 `dataRoot` 指回那里即可继续使用。
+`engines.dsh` 为 `>=0.3.0-rc.1 <0.4.0`：DSH 仅凭它判定兼容性。该范围已在 DSH 0.3.0-rc.1 与 0.3.0-rc.4 上实测通过（三套测试全过，Host/Client 接缝与真机 Web UI 均已核验）。若 DSH 变更改变了私有 chat/行接缝的形状，接缝优雅降级并输出控制台警告，删除功能不受影响。实测更新的 DSH minor 后再次上调上界并重跑三套测试。此前设过 `DSH_HOME` 的安装，其撤销快照仍留在旧的 `~/.dsh/session-undo` 默认位置；把 `dataRoot` 指回那里即可继续使用。
 
 ## 致谢
 

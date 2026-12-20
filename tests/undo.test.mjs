@@ -576,10 +576,10 @@ test('messageContent extracts text, image refs, and provider-derived file downlo
   assert.equal(result.ok, true)
   assert.equal(result.data.text, 'look\nplease')
   // Attachments keep the message's original interleaved order; both kinds
-  // carry provider-derived /api/file URLs.
+  // carry provider-derived relative api/file URLs (reverse-proxy safe).
   assert.deepEqual(result.data.attachments, [
-    { kind: 'image', attachment: imageRef, url: `/api/file?path=${encodeURIComponent(join(root, 'objects', 'aa', 'a'.repeat(64)))}` },
-    { kind: 'file', attachment: fileRef, url: `/api/file?path=${encodeURIComponent(join(root, 'files', 'bb', 'b'.repeat(64), 'report.pdf'))}` },
+    { kind: 'image', attachment: imageRef, url: `api/file?path=${encodeURIComponent(join(root, 'objects', 'aa', 'a'.repeat(64)))}` },
+    { kind: 'file', attachment: fileRef, url: `api/file?path=${encodeURIComponent(join(root, 'files', 'bb', 'b'.repeat(64), 'report.pdf'))}` },
   ])
   assert.equal(result.data.omitted, 0)
 })
@@ -622,4 +622,68 @@ test('messageContent omits file attachments whose host location cannot be verifi
   }, { sessionId: 's1', seq: 1 })
   assert.equal(r2.data.attachments.length, 0)
   assert.equal(r2.data.omitted, 1)
+  // The root directory itself is refused too.
+  const r3 = await messageContent({
+    get: (name) => name === 'sessions' ? sessions : { root, fileHostPath: () => root },
+  }, { sessionId: 's1', seq: 1 })
+  assert.equal(r3.data.attachments.length, 0)
+  assert.equal(r3.data.omitted, 1)
+})
+
+test('forgetSession prevents queued turn snapshots from resurrecting after deletion', async () => {
+  const work = await mkdtemp(join(tmpdir(), 'dsh-undo-forget-'))
+  const data = await mkdtemp(join(tmpdir(), 'dsh-undo-data-'))
+  try {
+    await writeFile(join(work, 'a.txt'), 'hello\n')
+    const events = new Map()
+    const routes = new Map()
+    let releaseGit
+    const gate = new Promise((resolve) => { releaseGit = resolve })
+    const subprocess = {
+      resolveExecutable: async () => 'git',
+      spawn: (opts) => ({
+        done: (async () => {
+          await gate
+          return { exitCode: 0 }
+        })(),
+        collected: {
+          stdout: { readFrom: () => ({ text: opts.argv.includes('write-tree') ? 'a'.repeat(40) : '', lossy: false }) },
+          stderr: { readFrom: () => ({ text: '' }) },
+        },
+      }),
+    }
+    const ctx = {
+      subprocess,
+      logger: { info() {}, warn() {} },
+      effect: (fn) => fn(),
+      inject: () => () => {},
+      get: (name) => name === 'workingDirectory' ? { get: () => work } : undefined,
+      on: (name, fn) => {
+        const list = events.get(name) ?? []
+        list.push(fn)
+        events.set(name, list)
+        return () => {}
+      },
+      webServer: { register: (def) => { routes.set(def.path, def); return () => {} } },
+    }
+    const undo = mountUndo(ctx, resolveUndoConfig({ dataRoot: data }))
+    const session = { id: 's-race', header: { cwd: '/old-cwd', origin: 'user' } }
+    for (const fn of events.get('session/event') ?? []) {
+      fn(session, { type: 'turn/start', data: { turn: 1 } })
+      fn(session, { type: 'turn/end', data: { turn: 1 } })
+    }
+    // Delete the session while both turn snapshots are still blocked inside git.
+    const forgetting = undo.forgetSession('s-race')
+    releaseGit()
+    await forgetting
+    await new Promise(resolve => setTimeout(resolve, 50))
+    const listRoute = routes.get('/session-undo/snapshots')
+    const req = { method: 'POST', [Symbol.asyncIterator]: async function* () { yield Buffer.from(JSON.stringify({ sessionId: 's-race' })) } }
+    const res = { statusCode: 0, setHeader() {}, end(payload) { this.payload = payload } }
+    await listRoute.handler(req, res, { principal: { kind: 'owner' } })
+    assert.deepEqual(JSON.parse(res.payload).data.turns, [], 'no snapshot resurrected after forgetSession')
+  } finally {
+    await rm(work, { recursive: true, force: true })
+    await rm(data, { recursive: true, force: true })
+  }
 })

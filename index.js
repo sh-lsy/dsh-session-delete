@@ -22,7 +22,7 @@
  * @module @sh-lsy/dsh-session-delete
  */
 import { createHash } from 'node:crypto'
-import { readdir, rm, stat } from 'node:fs/promises'
+import { lstat, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, sep } from 'node:path'
 import { mountUndo, resolveUndoConfig, undoDefaults } from './undo-host.js'
@@ -187,7 +187,7 @@ async function titleOfSession(ctx, sessionId) {
     for (const event of events) {
       if (event.type === 'user/message' && event.data?.source?.kind === 'user') {
         const text = (event.data.content ?? []).filter(block => block?.type === 'text').map(block => block.text ?? '').join(' ').replace(/\s+/gu, ' ').trim()
-        if (text !== '') return text.slice(0, 80)
+        if (text !== '' && text !== '(empty message)' && text !== '[rewound]') return text.slice(0, 80)
       }
     }
     return ''
@@ -295,11 +295,19 @@ export async function deleteSession(ctx, config, request, undo) {
   }
 
   const wasPinned = data.pinned === true
+  const alreadyArchived = data.archived === true
+  // Register the worktree/cleanup listener BEFORE archiveSession(), because the
+  // registry emits workspace/session-archived synchronously inside archiveSession()
+  // and a fast reclamation could finish before a post-archive listener attaches.
+  const worktreeWait = prepareWorktreeCleanup(ctx, config, sessionId, data.worktree, alreadyArchived)
   let archived = false
   try {
     await ctx.workspaceRegistry.archiveSession(sessionId, { stopActivity: true })
-    archived = true
+    // Only roll back archives that THIS deletion created; an already-archived
+    // session must stay archived on a later refusal or error.
+    archived = !alreadyArchived
   } catch (error) {
+    worktreeWait.cancel()
     // Without the archive gate a new turn could start mid-deletion and recreate
     // the Session, so a failed archive aborts rather than proceeding unsafe.
     return {
@@ -334,6 +342,7 @@ export async function deleteSession(ctx, config, request, undo) {
   // its closing append would recreate the deleted Session. An idle live Session
   // passes immediately; a stopped one settles within the bounded wait.
   if (data.live && !(await waitForIdle(ctx, sessionId, config.stopSettleMs))) {
+    worktreeWait.cancel()
     await rollbackArchive()
     return {
       ok: false,
@@ -343,7 +352,7 @@ export async function deleteSession(ctx, config, request, undo) {
     }
   }
 
-  const worktree = await reclaimWorktree(ctx, config, sessionId, data.worktree)
+  const worktree = await worktreeWait.settle()
 
   try {
     await removeWithRetry(data.directory)
@@ -511,11 +520,25 @@ export async function batchDelete(ctx, config, request, undo) {
  */
 async function refsOfSession(ctx, sessionId) {
   const refs = new Set()
+  const scan = (value) => {
+    if (value === undefined || value === null) return
+    for (const match of JSON.stringify(value).matchAll(/sha256:([a-f0-9]{64})/gu)) refs.add(match[1])
+  }
   let handle
   try {
     handle = await ctx.sessionPersistence.open(sessionId, 'read')
     const { events } = await handle.read()
-    for (const match of JSON.stringify(events).matchAll(/sha256:([a-f0-9]{64})/gu)) refs.add(match[1])
+    scan(events)
+    // Live sessions may hold newly appended events not yet flushed to disk, and
+    // queued inbox items not yet written to the event log; scan both so deep GC
+    // never drops an attachment a live session is about to use.
+    const live = ctx.get('sessions')?.get(sessionId)
+    if (typeof live?.snapshotEvents === 'function') scan(live.snapshotEvents())
+    const inbox = ctx.get('agents')?.get(sessionId)?.inbox
+    if (inbox !== undefined) {
+      scan(inbox.nextTurn)
+      scan(inbox.nextStep)
+    }
     return { refs, readable: true }
   } catch {
     // An unreadable Session's references are UNKNOWN, not empty. Callers must
@@ -643,41 +666,73 @@ async function waitForIdle(ctx, sessionId, timeoutMs) {
 
 /** The Session's own recorded checkouts, newest first, when the projection cache holds them. */
 function ownedWorktrees(ctx, header) {
-  const cached = ctx.get('sessionProjectionCache')?.cachedSnapshot?.(header, ['worktree'])
+  const cached = ctx.get('sessionProjections')?.getProjectionsFromCache?.(header, ['worktree'])
+    ?? ctx.get('sessionProjectionCache')?.cachedSnapshot?.(header, ['worktree'])
   const created = cached?.values?.worktree
   if (!Array.isArray(created)) return []
   return created.filter(entry => entry?.owned === true && typeof entry?.worktree?.path === 'string')
 }
 
 /**
- * Wait for the shipped worktree reclamation to settle for this Session.
+ * Subscribe to the shipped worktree reclamation BEFORE archiveSession() fires,
+ * so a fast cleanup is captured and never missed.
  *
  * A checkout is removed only when the official inspection proves it clean and
  * unreferenced; the branch is never deleted. Every other outcome retains it,
  * which the caller reports instead of failing the Session deletion.
  */
-async function reclaimWorktree(ctx, config, sessionId, owned) {
-  if (owned === null || owned === undefined) return { status: 'absent' }
+function prepareWorktreeCleanup(ctx, config, sessionId, owned, alreadyArchived) {
+  if (owned === null || owned === undefined) {
+    return { cancel: () => {}, settle: async () => ({ status: 'absent' }) }
+  }
   const worktrees = ctx.get('worktrees')
-  if (worktrees === undefined) return { status: 'unavailable', path: owned.path, branch: owned.branch }
-  const settled = await new Promise((resolve) => {
-    let done = false
-    const finish = (status) => {
-      if (done) return
-      done = true
-      dispose()
-      clearTimeout(timer)
-      resolve(status)
-    }
-    const dispose = ctx.on('worktree/cleanup', (info) => {
-      if (info?.sessionId !== sessionId) return
-      const status = info?.cleanup?.status
-      if (status === 'scheduled') return
-      finish(status)
-    })
-    const timer = setTimeout(() => finish('timeout'), config.worktreeTimeoutMs)
+  if (worktrees === undefined) {
+    return { cancel: () => {}, settle: async () => ({ status: 'unavailable', path: owned.path, branch: owned.branch }) }
+  }
+  if (alreadyArchived) {
+    // archiveSession() is a no-op for an already-archived id and does not emit
+    // workspace/session-archived, so no new worktree/cleanup event will fire.
+    return { cancel: () => {}, settle: async () => ({ status: 'already-archived', path: owned.path, branch: owned.branch }) }
+  }
+  let resolvedStatus
+  let resolver
+  let disposed = false
+  let dispose = () => {}
+  const stopListening = () => {
+    if (disposed) return
+    disposed = true
+    dispose()
+  }
+  dispose = ctx.on('worktree/cleanup', (info) => {
+    if (info?.sessionId !== sessionId) return
+    const status = info?.cleanup?.status
+    if (status === 'scheduled') return
+    resolvedStatus = status
+    stopListening()
+    resolver?.(status)
   })
-  return { status: settled, path: owned.path, branch: owned.branch }
+  return {
+    cancel: stopListening,
+    settle: async () => {
+      if (resolvedStatus !== undefined) {
+        return { status: resolvedStatus, path: owned.path, branch: owned.branch }
+      }
+      const status = await new Promise((resolve) => {
+        let done = false
+        let timer
+        const finish = (value) => {
+          if (done) return
+          done = true
+          stopListening()
+          if (timer !== undefined) clearTimeout(timer)
+          resolve(value)
+        }
+        resolver = finish
+        timer = setTimeout(() => finish('timeout'), config.worktreeTimeoutMs)
+      })
+      return { status, path: owned.path, branch: owned.branch }
+    },
+  }
 }
 
 /** Most recent activity: the header timestamp or the log's own mtime, whichever is later. */
@@ -719,8 +774,9 @@ async function removeSpill(config, sessionId, warnings) {
   for (const root of roots) {
     const directory = join(root, name)
     try {
-      const identity = await stat(directory)
-      if (!identity.isDirectory()) continue
+      const identity = await lstat(directory)
+      // Refuse symlinks so a redirected spill entry can never delete outside its root.
+      if (identity.isSymbolicLink() || !identity.isDirectory()) continue
       await rm(directory, { recursive: true, force: true })
       removed.push(directory)
     } catch (error) {

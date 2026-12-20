@@ -685,3 +685,106 @@ test('concurrent applies keep independent undo handles (no module-global cross-t
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('ownedWorktrees reads sessionProjections.getProjectionsFromCache and captures early worktree/cleanup', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-sd-'))
+  try {
+    const { log } = await sessionDir(root)
+    const listeners = new Map()
+    const ctx = makeContext({
+      stat: async () => snapshot(log),
+      services: {
+        worktrees: {},
+        sessionProjections: {
+          getProjectionsFromCache: (_header, keys) => keys.includes('worktree')
+            ? { values: { worktree: [{ owned: true, worktree: { path: '/tmp/wt', branch: 'feat' } }] } }
+            : undefined,
+        },
+      },
+    })
+    ctx.on = (name, fn) => {
+      const list = listeners.get(name) ?? []
+      list.push(fn)
+      listeners.set(name, list)
+      return () => { listeners.set(name, (listeners.get(name) ?? []).filter(item => item !== fn)) }
+    }
+    const origArchive = ctx.workspaceRegistry.archiveSession
+    ctx.workspaceRegistry.archiveSession = async (id, opts) => {
+      await origArchive(id, opts)
+      // Emit worktree/cleanup synchronously inside archiveSession — before waitForIdle returns.
+      for (const fn of [...(listeners.get('worktree/cleanup') ?? [])]) {
+        fn({ sessionId: id, path: '/tmp/wt', cleanup: { revision: 1, status: 'removed' } })
+      }
+    }
+    const inspected = await inspectSession(ctx, resolveConfig(undefined), SESSION)
+    assert.deepEqual(inspected.data.worktree, { path: '/tmp/wt', branch: 'feat' })
+    const deleted = await deleteSession(ctx, resolveConfig({ worktreeTimeoutMs: 500 }), { sessionId: SESSION, acknowledged: true })
+    assert.equal(deleted.ok, true)
+    assert.equal(deleted.data.worktree.status, 'removed')
+    assert.equal((listeners.get('worktree/cleanup') ?? []).length, 0, 'listener disposed after cleanup')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('rollbackArchive does not unarchive a session that was already archived before deletion', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-sd-'))
+  try {
+    const { log } = await sessionDir(root)
+    const ctx = makeContext({
+      stat: async () => snapshot(log),
+      archived: [SESSION],
+      services: { agents: new Map([[SESSION, { status: 'running' }]]) },
+    })
+    const deleted = await deleteSession(ctx, resolveConfig({ stopSettleMs: 50 }), { sessionId: SESSION, acknowledged: true })
+    assert.equal(deleted.ok, false)
+    assert.equal(deleted.code, 'still-running')
+    assert.equal(ctx.archived.has(SESSION), true, 'pre-existing archive state must be preserved')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('batchDelete deep cleanup preserves attachments referenced only by live unflushed events or inbox', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-sd-'))
+  try {
+    const hexLive = 'e'.repeat(64)
+    const hexInbox = 'f'.repeat(64)
+    const s1 = SESSION
+    const s2 = 'session-live-holder'
+    const dirs = { [s1]: await sessionDir(root, s1), [s2]: await sessionDir(root, s2) }
+    // Disk logs: s1 references both; s2 has neither flushed to disk yet.
+    const logs = {
+      [s1]: [
+        { attachment: { attachmentId: `sha256:${hexLive}` } },
+        { attachment: { attachmentId: `sha256:${hexInbox}` } },
+      ],
+      [s2]: [],
+    }
+    const attachRoot = join(root, 'attachments', 'v1')
+    for (const hex of [hexLive, hexInbox]) {
+      await mkdir(join(attachRoot, 'objects', hex.slice(0, 2)), { recursive: true })
+      await writeFile(join(attachRoot, 'objects', hex.slice(0, 2), hex), 'bytes')
+    }
+    const workspace = { id: 'w1', path: '/tmp/demo', sessionIds: [s1, s2], async detachSession() {} }
+    const ctx = makeContext({
+      workspaces: [workspace],
+      logs,
+      stat: async (id) => snapFor(dirs[id].log, id),
+      list: async () => [s1, s2].map(id => snapFor(dirs[id].log, id)).filter(s => existsSync(s.location.path)),
+      services: {
+        attachments: localStore(attachRoot),
+        sessions: new Map([[s2, { snapshotEvents: () => [{ attachment: { attachmentId: `sha256:${hexLive}` } }] }]]),
+        agents: new Map([[s2, { status: 'idle', inbox: { nextTurn: [{ content: [{ attachment: { attachmentId: `sha256:${hexInbox}` } }] }], nextStep: [] } }]]),
+      },
+    })
+    const result = await batchDelete(ctx, resolveConfig(undefined), { sessionIds: [s1], deepAttachments: true })
+    assert.equal(result.ok, true)
+    assert.equal(result.data.attachments.removed, 0)
+    assert.equal(result.data.attachments.kept, 2)
+    assert.equal(existsSync(join(attachRoot, 'objects', hexLive.slice(0, 2), hexLive)), true)
+    assert.equal(existsSync(join(attachRoot, 'objects', hexInbox.slice(0, 2), hexInbox)), true)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

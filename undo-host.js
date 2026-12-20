@@ -357,6 +357,9 @@ export function mountUndo(ctx, config) {
   }
 
   const pending = new Map()
+  // Tombstones for deleted sessions: prevents in-flight or queued turn/start and
+  // turn/end snapshots from resurrecting records in snapshots.json after delete.
+  const forgotten = new Set()
   const snapshotOf = async (cwd) => {
     const exe = await executable()
     if (exe === null) return null
@@ -365,16 +368,22 @@ export function mountUndo(ctx, config) {
     return snapshotTree(ctx, config, exe, workspace, new AbortController().signal)
   }
   const recordStart = async (sessionId, turn, cwd) => {
-    const treeId = await enqueueGit(() => snapshotOf(cwd))
-    if (treeId === null) return
+    if (forgotten.has(sessionId)) return
+    const treeId = await enqueueGit(() => forgotten.has(sessionId) ? null : snapshotOf(cwd))
+    if (treeId === null || forgotten.has(sessionId)) return
+    await loadPromise
+    if (forgotten.has(sessionId)) return
     const key = `${sessionId}#${turn}`
     const existing = snapshots.get(key)
     snapshots.set(key, { sessionId, turn, startTree: treeId, endTree: existing?.endTree ?? null, cwd, time: Date.now() })
     await persist()
   }
   const recordEnd = async (sessionId, turn, cwd) => {
-    const treeId = await enqueueGit(() => snapshotOf(cwd))
-    if (treeId === null) return
+    if (forgotten.has(sessionId)) return
+    const treeId = await enqueueGit(() => forgotten.has(sessionId) ? null : snapshotOf(cwd))
+    if (treeId === null || forgotten.has(sessionId)) return
+    await loadPromise
+    if (forgotten.has(sessionId)) return
     const key = `${sessionId}#${turn}`
     const existing = snapshots.get(key)
     snapshots.set(key, { sessionId, turn, startTree: existing?.startTree ?? treeId, endTree: treeId, cwd, time: Date.now() })
@@ -386,12 +395,19 @@ export function mountUndo(ctx, config) {
   ctx.on('session/event', (session, event) => {
     if (!config.snapshotEnabled) return
     if (event.type !== 'turn/start' && event.type !== 'turn/end') return
-    const { cwd, origin, delegationDepth } = session.header
+    const { origin, delegationDepth } = session.header
+    const cwd = ctx.get('workingDirectory')?.get?.(session) ?? session.header.cwd
     if (origin === 'subagent' || (delegationDepth ?? 0) > 0 || cwd === undefined) return
+    if (forgotten.has(session.id)) return
     const record = event.type === 'turn/start' ? recordStart : recordEnd
     const promise = record(session.id, event.data.turn, cwd)
       .catch(error => ctx.logger.warn(`session-undo: snapshot failed for ${session.id} turn ${event.data.turn}: ${String(error)}`))
-    if (event.type === 'turn/start') pending.set(session.id, promise)
+    if (event.type === 'turn/start') {
+      pending.set(session.id, promise)
+      void promise.finally(() => {
+        if (pending.get(session.id) === promise) pending.delete(session.id)
+      })
+    }
   })
   ctx.on('tools/pre-execute', async (exec, next) => {
     const sessionId = exec.agent?.session?.id
@@ -450,19 +466,25 @@ export function mountUndo(ctx, config) {
   })
 
   // Drop a deleted session's snapshot records so the store does not grow forever.
+  // Mark the session forgotten first and barrier behind enqueueGit so any queued
+  // turn/start or turn/end snapshot finishes (and is discarded) before purging.
   const forgetSession = async (sessionId) => {
+    forgotten.add(sessionId)
+    pending.delete(sessionId)
     await loadPromise
-    let changed = false
-    for (const [key, record] of snapshots) {
-      if (record.sessionId === sessionId) {
-        snapshots.delete(key)
-        changed = true
+    await enqueueGit(async () => {
+      let changed = false
+      for (const [key, record] of snapshots) {
+        if (record.sessionId === sessionId) {
+          snapshots.delete(key)
+          changed = true
+        }
       }
-    }
-    if (changed) {
-      await persist()
-      await enqueueGit(async () => pruneShadowObjects(ctx, config, await executable(), snapshots)).catch(() => {})
-    }
+      if (changed) {
+        await persist()
+        await pruneShadowObjects(ctx, config, await executable(), snapshots).catch(() => {})
+      }
+    })
   }
   // Enforce the retention window once at mount and reclaim the freed git objects.
   void loadPromise.then(async () => {
@@ -794,7 +816,7 @@ export async function messageContent(ctx, body) {
   return { ok: true, data: { seq, text: textOf(content), attachments, omitted } }
 }
 
-/** The authenticated /api/file URL for one stored attachment object, or undefined when unverifiable. */
+/** The authenticated api/file URL for one stored attachment object, or undefined when unverifiable. */
 function attachmentDownloadUrl(store, ref, kind) {
   const root = store?.root
   if (typeof root !== 'string') return undefined
@@ -803,8 +825,10 @@ function attachmentDownloadUrl(store, ref, kind) {
   let hostPath
   try { hostPath = hostPathOf.call(store, ref) } catch { return undefined }
   if (typeof hostPath !== 'string') return undefined
-  if (hostPath !== root && !hostPath.startsWith(root + sep)) return undefined
-  return `/api/file?path=${encodeURIComponent(hostPath)}`
+  if (!hostPath.startsWith(root + sep)) return undefined
+  // Document-relative path matches DSH's own workspace-path helper so reverse
+  // proxies mounted under a subpath prefix continue to resolve api/file.
+  return `api/file?path=${encodeURIComponent(hostPath)}`
 }
 
 /** Drop snapshot metadata older than the retention window. */

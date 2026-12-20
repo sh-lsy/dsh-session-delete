@@ -254,7 +254,7 @@ const SESSION_DELETE_CSS = `
 }
 .sd-name { margin: 0 0 2px; font-size: 14px; line-height: 22px; font-weight: 500; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
 .sd-id { margin: 0 0 10px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-caption); overflow-wrap: anywhere; }
-.sd-title-input { display: block; width: 100%; margin: 6px 0 0; padding: 6px 8px; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); border: 1px solid var(--dsw-alias-border-primary); border-radius: var(--dsw-radius-sm); box-sizing: border-box; }
+.sd-title-input { display: block; width: 100%; margin: 6px 0 0; padding: 6px 8px; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); border: 1px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-sm); box-sizing: border-box; }
 .sd-meta { margin: 0 0 10px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
 .sd-scope { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
 .sd-hint { margin: 10px 0 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-caption); overflow-wrap: anywhere; }
@@ -308,8 +308,8 @@ const SESSION_DELETE_CSS = `
 .su-files { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; max-height: min(280px, 40vh); overflow-y: auto; }
 .su-file { display: flex; align-items: center; gap: 8px; font-size: 12px; line-height: 18px; }
 .su-file-action { flex: none; min-width: 36px; color: var(--dsw-alias-label-caption); }
-.su-file-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-secondary); font-family: var(--dsh-font-mono, monospace); }
-.su-file-conflict .su-file-action { color: var(--dsw-alias-state-warning-primary, var(--dsw-alias-state-error-primary)); }
+.su-file-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-secondary); font-family: var(--ds-font-family-code, var(--dsh-font-family-code-default, ui-monospace, Consolas, monospace)); }
+.su-file-conflict .su-file-action { color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-error-primary)); }
 .su-file-conflict .su-file-path { text-decoration: line-through; opacity: 0.7; }
 `
 
@@ -440,15 +440,15 @@ function showBanner(text) {
   }
 }
 
-let overlayReady = false
-let dialogRendered = false
+/** Per-apply runtime flags so concurrent instances or hot-reloads do not share state. */
+const defaultRuntimeState = { overlayReady: false, dialogRendered: false, conversationServiceRef: undefined }
 
 /** The confirmation dialog; it owns the request lifecycle for one session at a time. */
 function DeleteDialog(props) {
   // The renderer binds every `hooks` source to a SELECTOR hook: it must be
   // called with a selection function (`useArchiveRequest(pending => pending)`).
   const request = typeof props.useRequest === 'function' ? props.useRequest(state => state) : null
-  if (request !== null) dialogRendered = true
+  if (request !== null && props.runtimeState) props.runtimeState.dialogRendered = true
   const [phase, setPhase] = React.useState({ kind: 'idle' })
   const [confirmText, setConfirmText] = React.useState('')
 
@@ -937,7 +937,7 @@ async function waitForRewindOutcome(ctx, sessionId, beforeSeq) {
  * with the withdrawn prompt. Same session, no fork (opencode-style). The request
  * is a user-message row {sessionId, seq, text}: seq is the target, text the prompt.
  * Success is judged by the command's settled outcome, not the `matched` flag. */
-async function runUndo(ctx, request, mode) {
+async function runUndo(ctx, request, mode, runtimeState = defaultRuntimeState) {
   const { sessionId, seq, text } = request
   const face = ctx.sessions.binding(sessionId)?.session
   if (face === undefined) return { ok: false, code: 'not-live', message: '会话不可用' }
@@ -961,7 +961,7 @@ async function runUndo(ctx, request, mode) {
   try { content = await post('/session-undo/message-content', { sessionId, seq }) } catch { content = null }
   if (content?.ok !== true) console.warn('session-undo: message-content route unavailable; restoring text only', content?.code ?? content?.message ?? 'no response')
   const full = content?.ok === true ? content.data : null
-  const prefill = await refillComposer(ctx, sessionId, full?.text ?? text, full, face)
+  const prefill = await refillComposer(ctx, sessionId, full?.text ?? text, full, face, runtimeState)
   return {
     ok: true,
     prefillOk: prefill.textOk,
@@ -1484,11 +1484,6 @@ function UserRewindAction(props) {
   }, React.createElement(UndoIcon))
 }
 
-// Service reference captured via inject (the access path proven to work in
-// this plugin's chat-visibility seam), preferred over plain ctx.get at
-// restore time.
-let conversationServiceRef
-
 /** The session's agent-scoped context: the retained scope, falling back to the
  * binding's own ctx (scope() only answers while a generation is retained). */
 function sessionScopeOf(ctx, sessionId) {
@@ -1498,24 +1493,29 @@ function sessionScopeOf(ctx, sessionId) {
 /** The per-session input facade. The resolver lives on the `conversation`
  * service (ConversationController.input), NOT on uiConversation — the latter
  * owns registries/bindings/images only. */
-function inputFaceOf(ctx, sessionId) {
+function inputFaceOf(ctx, sessionId, runtimeState = defaultRuntimeState) {
   const actx = sessionScopeOf(ctx, sessionId)
   if (actx === undefined) return undefined
-  const conversation = conversationServiceRef ?? ctx.get('conversation')
-  return conversation?.input?.for(actx)
+  const conversation = runtimeState.conversationServiceRef ?? ctx.get('conversation')
+  // input.for(actx) throws if the retained scope was just disposed mid-rewind.
+  try {
+    return conversation?.input?.for(actx)
+  } catch {
+    return undefined
+  }
 }
 
 /** Restore the withdrawn prompt to the composer: text via the facade setDraft
  * (then DOM fallback), attachments via the official conversation intake. An
  * attachment-only message (empty text) still restores its attachments. Returns
  * {textOk, restored, failed, degraded}; never throws into runUndo. */
-function refillComposer(ctx, sessionId, text, content, face) {
+function refillComposer(ctx, sessionId, text, content, face, runtimeState = defaultRuntimeState) {
   const wanted = Array.isArray(content?.attachments) ? content.attachments : []
   return new Promise((resolve) => {
     let settled = false
     const finish = (value) => { if (!settled) { settled = true; resolve(value) } }
     const withAttachments = (textOk) => {
-      restoreAttachments(ctx, sessionId, wanted, face)
+      restoreAttachments(ctx, sessionId, wanted, face, runtimeState)
         .then(({ restored, failed, degraded, detail }) => {
           // An empty-text message counts as prefilled only when something landed.
           finish({ textOk: text === '' ? restored > 0 : textOk, restored, failed, degraded, detail: detail ?? '' })
@@ -1525,7 +1525,7 @@ function refillComposer(ctx, sessionId, text, content, face) {
     if (text === '') { withAttachments(true); return }
     let tries = 0
     const write = () => {
-      const input = inputFaceOf(ctx, sessionId)
+      const input = inputFaceOf(ctx, sessionId, runtimeState)
       if (input !== undefined) {
         try { input.setDraft(text); return true } catch { /* fall through to DOM */ }
       }
@@ -1557,17 +1557,17 @@ function refillComposer(ctx, sessionId, text, content, face) {
  * Re-materialize the withdrawn message's attachments into the composer draft
  * through the official intake: conversation.createDrafts registers browser
  * Files (uploads start immediately), input.addAttachments binds them to the
- * draft. Bytes fetch uniformly from the authenticated /api/file URLs the Host
+ * draft. Bytes fetch uniformly from the authenticated api/file URLs the Host
  * derived from the provider's own hostPath (images carry their mediaType in
  * the ref, so the File MIME does not depend on the object's extensionless
  * name). Any missing intake API degrades the whole attachment arm with a
  * visible warning naming the gap; per-item failures are counted and never
  * block the remaining items.
  */
-async function restoreAttachments(ctx, sessionId, wanted, face) {
+async function restoreAttachments(ctx, sessionId, wanted, face, runtimeState = defaultRuntimeState) {
   if (wanted.length === 0) return { restored: 0, failed: 0, degraded: false, detail: '' }
-  const conversation = conversationServiceRef ?? ctx.get('conversation')
-  const input = inputFaceOf(ctx, sessionId)
+  const conversation = runtimeState.conversationServiceRef ?? ctx.get('conversation')
+  const input = inputFaceOf(ctx, sessionId, runtimeState)
   const missing = [
     typeof conversation?.createDrafts !== 'function' ? 'conversation.createDrafts' : null,
     typeof input?.addAttachments !== 'function' ? 'input.addAttachments' : null,
@@ -1633,17 +1633,22 @@ async function restoreAttachments(ctx, sessionId, wanted, face) {
 
 function apply(ctx) {
   try {
+    const runtimeState = { overlayReady: false, dialogRendered: false, conversationServiceRef: undefined }
     stylesEffect(ctx)
+    const registerLocale = (ns, dictMap) => {
+      for (const [locale, dict] of Object.entries(dictMap)) {
+        try {
+          const dispose = ctx.locale.register(ns, locale, { ...dictMap.en, ...dict })
+          if (typeof dispose === 'function') ctx.effect(() => dispose, `${ns}: locale ${locale}`)
+        } catch (error) {
+          console.warn(`${ns}: locale dictionary already registered`, error)
+        }
+      }
+    }
     const t = ctx.locale.bind(NS)
     // Every language carries the English keys it does not translate, so `t`
     // never falls back to a raw key for a locale with a partial dictionary.
-    for (const [locale, dict] of Object.entries(DICT)) {
-      try {
-        ctx.locale.register(NS, locale, { ...DICT.en, ...dict })
-      } catch (error) {
-        console.warn('session-delete: locale dictionary already registered', error)
-      }
-    }
+    registerLocale(NS, DICT)
     const request = createSource(null)
     const batchRequest = createSource(null)
 
@@ -1662,14 +1667,14 @@ function apply(ctx) {
         afterContent: true,
         failureLabel: t('failure.deleteSession'),
         run: () => {
-          dialogRendered = false
+          runtimeState.dialogRendered = false
           request.set({ sessionId: target.sessionId, displayTitle: target.displayTitle })
-          if (!overlayReady) {
+          if (!runtimeState.overlayReady) {
             showBanner('session-delete: the shell.overlay slot is unavailable, so the confirmation dialog could not open')
             return
           }
           setTimeout(() => {
-            if (!dialogRendered) {
+            if (!runtimeState.dialogRendered) {
               showBanner('session-delete: the confirmation dialog did not render; the browser console holds the error')
               console.error('session-delete: dialog did not render for the requested session')
             }
@@ -1692,8 +1697,8 @@ function apply(ctx) {
     }), 'session-delete: workspace batch menu')
 
     ctx.slots.inject('shell.overlay', () => {
-      overlayReady = true
-      return ctx.slots.register({
+      runtimeState.overlayReady = true
+      const disposeSlot = ctx.slots.register({
         name: 'shell.overlay',
         id: 'session-delete.dialog',
         locale: NS,
@@ -1702,8 +1707,13 @@ function apply(ctx) {
           dismiss: () => { request.set(null) },
           refreshSessions: () => { void ctx.sessions.refresh() },
           translate: t,
+          runtimeState,
         }),
       }, DeleteDialog)
+      return () => {
+        runtimeState.overlayReady = false
+        disposeSlot?.()
+      }
     })
 
     ctx.slots.inject('shell.overlay', () => ctx.slots.register({
@@ -1721,17 +1731,14 @@ function apply(ctx) {
 
     // Turn undo: a second locale namespace, the message-strip icon, and a dialog.
     const tu = ctx.locale.bind(UNDO_NS)
-    for (const [locale, dict] of Object.entries(UNDO_DICT)) {
-      try { ctx.locale.register(UNDO_NS, locale, { ...UNDO_DICT.en, ...dict }) }
-      catch (error) { console.warn('session-undo: locale already registered', error) }
-    }
+    registerLocale(UNDO_NS, UNDO_DICT)
     const undoRequest = createSource(null)
 
     // Capture the composer service through inject — the same access pattern
     // the chat-visibility seam uses successfully — so restore does not depend
     // on plain ctx.get visibility across plugin fibers.
     try {
-      ctx.inject(['conversation'], (child) => { conversationServiceRef = child.get('conversation') })
+      ctx.inject(['conversation'], (child) => { runtimeState.conversationServiceRef = child.get('conversation') })
     } catch { /* fall back to ctx.get at restore time */ }
 
     // ↶ on each user/steering message row (opencode-style). The row supplies the
@@ -1750,7 +1757,7 @@ function apply(ctx) {
         hooks: { undoRequest },
         dismiss: () => { undoRequest.set(null) },
         translate: tu,
-        confirmUndo: (request, mode) => runUndo(ctx, request, mode),
+        confirmUndo: (request, mode) => runUndo(ctx, request, mode, runtimeState),
       }),
     }, UndoDialog))
 

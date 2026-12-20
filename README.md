@@ -18,7 +18,8 @@ It is installed into a profile, so it lives **outside** the Harness repository: 
 ```
 right-click a session → 删除会话 (Delete session)
 right-click a workspace → 批量清理会话 (Clean up sessions)
-assistant message action strip → ↶ 回退此轮 (Undo this turn)
+user message action row → ↶ 回退到此处 (Rewind to here)
+composer /rewind → candidate picker (↑↓ / Enter / Esc)
 ```
 
 The delete entry sits directly below the built-in `归档会话` (Archive session) entry, in the danger colour.
@@ -60,7 +61,7 @@ itself is the confirmation — there is no title to type by default.
 - **Worktree safety** is the shipped one: `git status` must be clean, the checkout must be unreferenced elsewhere, and `git worktree remove` runs without `--force`. A dirty worktree is retained and reported; the Session log is still deleted.
 
 There is no age threshold on a manual deletion: naming one Session is an explicit
-choice. An age-based threshold belongs to batch cleanup, which is not implemented yet.
+choice. Age-based selection lives in batch cleanup below.
 
 ## Configuration
 
@@ -155,7 +156,7 @@ plugin or the delete feature.
 dsh plugin --profile web add @sh-lsy/dsh-session-delete
 ```
 
-Replace `web` with your profile name; in DSH Desktop use **Settings → Plugins**. After installing or updating, **restart DeepSeek Harness once** so the Host loads the recorder and the routes, then refresh the page — the undo icon appears on assistant messages.
+Replace `web` with your profile name; in DSH Desktop use **Settings → Plugins**. After installing or updating, **restart DeepSeek Harness once** so the Host loads the recorder and the routes, then refresh the page — the rewind icon appears on user messages (and `/rewind` is available in the composer).
 
 **From a local checkout (for development)**
 
@@ -172,32 +173,32 @@ After installing, restart DeepSeek Harness once, then refresh the Web page; the 
 The Node half registers owner-only HTTP routes (all require `peer.principal.kind === 'owner'`):
 
 - `POST /session-delete/inspect|delete|batch-inspect|batch-delete` — inventory, deletion (or a `needs-stop` reply), and batch cleanup with reference-counted attachment GC.
-- `POST /session-undo/preview|candidates|snapshots|purge|clear-queue` — file-impact preview, rewind candidate list, and snapshot store maintenance.
+- `POST /session-undo/preview|candidates|message-content|snapshots|purge|clear-queue` — file-impact preview, rewind candidate list, withdrawn message content/attachment URLs, and snapshot store maintenance.
 
 It also registers the `/rewind` command (appends a surface-replace marker to cut the model context and reverts the turn's files conflict-aware) and records a shadow-git snapshot at each turn start/end.
 
-The Web half (`client.js`) is a hand-written Client bundle in the `__ModuleLoader__.load` format (no build toolchain; only the shell baseline `react` and `@deepseek-ai/dsh-client-ui-primitives`). It registers the context menus and `shell.overlay` dialogs, mounts ↶ on user/steering rows, wraps the chat view builder to hide withdrawn rows (cuts derived from the durable rewind command node), and drives `/rewind @<seq> chat|both` — judging success by the command's settled outcome, then refilling the composer via `setDraft` (DOM fallback). All in the same session, no fork.
+The Web half (`client.js`) is a hand-written Client bundle in the `__ModuleLoader__.load` format (no build toolchain; it injects `contextMenus`, `slots`, `locale`, `sessions`, and `conversation`, optionally uses `uiConversation` and `commandUi`, and requires `react` and `@deepseek-ai/dsh-client-ui-primitives`). It registers the context menus and `shell.overlay` dialogs, mounts ↶ on user/steering rows, wraps the chat view builder to hide withdrawn rows (cuts derived from the durable rewind command node), and drives `/rewind @<seq> chat|both` — judging success by the command's settled outcome, then refilling the composer via `setDraft` (DOM fallback). All in the same session, no fork.
 
 ## Known limitations
 
 - A live Session's in-memory object stays attached after deletion (Harness has no public eviction API). It is archived, so it runs no further turn and appends nothing; the sidebar row is removed on refresh. The orphan is released when the process exits.
 - A deleted Session's id stays in the Workspace registry's in-memory header index until the next start; the row is removed immediately and the stale index entry is unreachable from the UI.
 - Lineage: deleting a Session that other Sessions forked from leaves their `parentSession` pointing at nothing. The dialog warns with the child count; only the displayed lineage is affected.
-- Rewind snapshots start at install/restart; earlier turns have none (file restore falls back to conversation-only). Snapshots auto-purge after `retentionDays` (metadata **and** the shadow-git objects via `git gc`), and are forgotten when a session is deleted. A nested git directory (gitlink) cannot be reverted file-by-file and is skipped as a conflict. Rewind cuts the model context via a surface replacement and hides the transcript client-side (same session; the durable log keeps the withdrawn turns). Only the turn's own changes are reverted; files modified afterward are skipped. A message already shadowed by compaction cannot be rewound to; steering targets support conversation-only rewind. Rewinding a message with attachments restores its text **and** its attachments to the composer, opencode-style (images read through the session's attachment API, files through the authenticated file route; an attachment-only message restores too). Files above the 50 MiB display limit, or any unavailable attachment API, degrade to a visible notice instead of failing the rewind.
+- Rewind snapshots start at install/restart; earlier turns have none (file restore falls back to conversation-only). Snapshots auto-purge after `retentionDays` (metadata **and** the shadow-git objects via `git gc`), and are forgotten when a session is deleted. A nested git directory (gitlink) cannot be reverted file-by-file and is skipped as a conflict. Rewind cuts the model context via a surface replacement and hides the transcript client-side (same session; the durable log keeps the withdrawn turns). Only the turn's own changes are reverted; files modified afterward are skipped. A message already shadowed by compaction cannot be rewound to; steering targets support conversation-only rewind. Rewinding a message with attachments restores its text **and** its attachments to the composer, opencode-style (both images and files are fetched uniformly through the authenticated `api/file?path=...` route derived from the attachment provider's host path; an attachment-only message restores too). Files above the 50 MiB display limit, or any unavailable attachment API, degrade to a visible notice instead of failing the rewind.
 - Legacy `[rewound]` markers written by the old prepare path have no command node, so their withdrawn rows may reappear after upgrade (the model context is still cut); new rewinds use command nodes and stay hidden across reloads.
 - The ↶ action mounts on the user/steering message row by taking over the shipped row component (a private seam, shape-checked and restored on unload); the transcript-hiding wraps the chat view builder (also private). Both degrade gracefully if a DSH upgrade changes their shape.
 
 ## Development
 
 ```sh
-node tests/host.test.mjs      # delete / batch + route/command registration (25 tests)
-node tests/undo.test.mjs      # rewind planning, real git/non-git conflict-aware restore (25 tests)
-node tests/client.test.mjs    # chat-visibility cut derivation + hiding (15 tests)
+node tests/host.test.mjs      # delete / batch + route/command registration (28 tests)
+node tests/undo.test.mjs      # rewind planning, real git/non-git conflict-aware restore (26 tests)
+node tests/client.test.mjs    # chat-visibility cut derivation + hiding + tokens (16 tests)
 ```
 
 `node --test tests/` spawns a child process per file, which some sandboxes block; running the file directly keeps the run in-process.
 
-`engines.dsh` is `>=0.3.0-rc.1 <0.4.0`: DSH reads it alone for compatibility. The range was raised after testing on DSH 0.3.0-rc.1 (all three suites pass, every `dsh.client.inject` seam still present). If a DSH change alters the private chat/row seams' shape, they degrade gracefully with a console warning and deletion is unaffected. Raise the bound again after testing a newer DSH minor and re-running the three suites. An installation that previously set `DSH_HOME` kept its undo store under the old `~/.dsh/session-undo` default; point `dataRoot` there to keep using those snapshots.
+`engines.dsh` is `>=0.3.0-rc.1 <0.4.0`: DSH reads it alone for compatibility. The range was verified on DSH 0.3.0-rc.1 and 0.3.0-rc.4 (all three suites pass, live Web UI and Host/Client seams verified). If a DSH change alters the private chat/row seams' shape, they degrade gracefully with a console warning and deletion is unaffected. Raise the bound again after testing a newer DSH minor and re-running the three suites. An installation that previously set `DSH_HOME` kept its undo store under the old `~/.dsh/session-undo` default; point `dataRoot` there to keep using those snapshots.
 
 ## Credits
 

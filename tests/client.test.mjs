@@ -401,3 +401,33 @@ test('runUndo fetches the withdrawn content and reports attachment restore count
     delete sandbox.clearTimeout
   }
 })
+
+test('client stylesheet uses valid DSH design tokens and input.for failures degrade cleanly', async () => {
+  assert.equal(source.includes('--dsw-alias-border-primary'), false, 'missing token removed')
+  assert.equal(source.includes('--dsw-alias-state-warning-primary'), false, 'typoed warn token removed')
+  assert.equal(source.includes('--dsh-font-mono'), false, 'non-existent mono token removed')
+  assert.equal(source.includes('--dsw-alias-border-l3'), true)
+  assert.equal(source.includes('--dsw-alias-state-warn-primary'), true)
+  assert.equal(source.includes('--ds-font-family-code'), true)
+
+  const { restoreAttachments } = mod.__rewindTest
+  const warnings = []
+  const realConsole = sandbox.console
+  sandbox.console = { warn: (...args) => warnings.push(args.join(' ')), error: () => {}, log: () => {} }
+  try {
+    const conversation = {
+      createDrafts: () => [],
+      input: { for: () => { throw new Error('requires a retained Session scope') } },
+    }
+    const ctx = {
+      get: (name) => name === 'conversation' ? conversation : undefined,
+      sessions: { scope: () => ({}) },
+    }
+    const result = await restoreAttachments(ctx, 's1', [{ kind: 'file', attachment: { name: 'a.txt' }, url: 'api/file?path=x' }], {})
+    assert.equal(result.degraded, true)
+    assert.equal(result.failed, 1)
+    assert.ok(warnings.some(w => w.includes('input.addAttachments')))
+  } finally {
+    sandbox.console = realConsole
+  }
+})
